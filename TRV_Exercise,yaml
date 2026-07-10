@@ -1,0 +1,158 @@
+blueprint:
+  name: TRV Anti-Seize Maintenance (Multi-Zone)
+  description: "Exercises TRVs by opening and closing them to prevent seizing. Dynamically reads limits, targets all or specific entities, and safely disables multiple heating sources during the sequence."
+  domain: automation
+  input:
+    target_all_trvs:
+      name: Target ALL Climate Entities
+      description: If enabled, this will ignore the manual selection below and exercise every climate device in your Home Assistant instance.
+      default: false
+      selector:
+        boolean: {}
+    trv_entities:
+      name: Specific TRVs to Exercise
+      description: Select specific climate entities if you are NOT using the 'Target ALL' option above.
+      default: []
+      selector:
+        entity:
+          domain: climate
+          multiple: true
+    heating_switches:
+      name: Heating Sources to Disable (Optional)
+      description: Select any switches, relays, or booleans to safely disable while the valves are opening.
+      default: []
+      selector:
+        entity:
+          multiple: true
+    schedule_time:
+      name: Schedule Time
+      description: Time of day to run the maintenance cycle.
+      default: "12:00:00"
+      selector:
+        time: {}
+    run_days:
+      name: Days of the Week
+      description: Which days should this maintenance run?
+      default: ["sun"]
+      selector:
+        select:
+          multiple: true
+          mode: list
+          options:
+            - label: Monday
+              value: mon
+            - label: Tuesday
+              value: tue
+            - label: Wednesday
+              value: wed
+            - label: Thursday
+              value: thu
+            - label: Friday
+              value: fri
+            - label: Saturday
+              value: sat
+            - label: Sunday
+              value: sun
+    cycles:
+      name: Exercise Cycles
+      description: How many times to open and close the valves per run.
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 5
+          step: 1
+    delay_duration:
+      name: Valve Travel Delay (Seconds)
+      description: How long to wait to allow the physical valve motor to move fully open or closed.
+      default: 120
+      selector:
+        number:
+          min: 10
+          max: 600
+          unit_of_measurement: "s"
+
+variables:
+  target_all: !input target_all_trvs
+  manual_trvs: !input trv_entities
+  heating_switches: !input heating_switches
+  
+  # Dynamically build the list of TRVs based on the boolean toggle
+  resolved_trvs: >
+    {% if target_all %}
+      {{ states.climate | map(attribute='entity_id') | list }}
+    {% else %}
+      {{ manual_trvs }}
+    {% endif %}
+    
+  # Combine TRVs and any selected heating switches for the snapshot
+  entities_to_snapshot: >
+    {% if heating_switches | length > 0 %}
+      {{ resolved_trvs + heating_switches }}
+    {% else %}
+      {{ resolved_trvs }}
+    {% endif %}
+
+trigger:
+  - trigger: time
+    at: !input schedule_time
+
+condition:
+  - condition: template
+    value_template: "{{ resolved_trvs | length > 0 }}"
+  - condition: time
+    weekday: !input run_days
+
+action:
+  # 1. Take a snapshot of the current state of the TRVs and Heating Sources
+  - action: scene.create
+    data:
+      scene_id: trv_maintenance_snapshot
+      snapshot_entities: "{{ entities_to_snapshot }}"
+
+  # 2. Disable the heating sources if any were provided
+  - if:
+      - condition: template
+        value_template: "{{ heating_switches | length > 0 }}"
+    then:
+      - action: homeassistant.turn_off
+        target:
+          entity_id: "{{ heating_switches }}"
+
+  # 3. Exercise the valves using dynamic limits
+  - repeat:
+      count: !input cycles
+      sequence:
+        
+        # Force Open (Read Max Temp Attribute)
+        - repeat:
+            for_each: "{{ resolved_trvs }}"
+            sequence:
+              - action: climate.set_temperature
+                target:
+                  entity_id: "{{ repeat.item }}"
+                data:
+                  temperature: "{{ state_attr(repeat.item, 'max_temp') | float(30) }}"
+        
+        # Wait for physical travel
+        - delay:
+            seconds: !input delay_duration
+        
+        # Force Close (Read Min Temp Attribute)
+        - repeat:
+            for_each: "{{ resolved_trvs }}"
+            sequence:
+              - action: climate.set_temperature
+                target:
+                  entity_id: "{{ repeat.item }}"
+                data:
+                  temperature: "{{ state_attr(repeat.item, 'min_temp') | float(5) }}"
+        
+        # Wait for physical travel
+        - delay:
+            seconds: !input delay_duration
+
+  # 4. Restore everything to the pre-maintenance snapshot
+  - action: scene.turn_on
+    target:
+      entity_id: scene.trv_maintenance_snapshot
