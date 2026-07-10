@@ -1,0 +1,195 @@
+blueprint:
+  name: TRV Exercise
+  description: >-
+    Exercises TRVs (Thermostatic Radiator Valves) by opening and closing them
+    to prevent the valve mechanism from seizing. Dynamically reads the min/max
+    temperature limits from each climate entity at runtime, targets all or
+    specific TRV entities, and safely disables multiple heating sources during
+    the sequence to prevent unwanted heating while the valves are being moved.
+  domain: script
+  source_url: https://github.com/willhaggan/TRV_Exercise
+  input:
+    trv_entities:
+      name: TRV Entities
+      description: >-
+        Select the climate entities representing TRVs to exercise. Leave empty
+        to target every climate entity currently known to Home Assistant.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          domain: climate
+    heating_entities:
+      name: Heating Sources
+      description: >-
+        Select entities (switches, input_booleans, climate entities, etc.)
+        representing heating sources that must be disabled during the exercise
+        sequence. Their states will be saved before the sequence begins and
+        fully restored once the TRVs have returned to their original setpoints.
+      default: []
+      selector:
+        entity:
+          multiple: true
+    open_wait:
+      name: Open Duration
+      description: >-
+        How long (in seconds) to hold the TRVs at their maximum temperature
+        setpoint (fully open position) during the exercise sequence.
+      default: 30
+      selector:
+        number:
+          min: 5
+          max: 600
+          unit_of_measurement: seconds
+          mode: slider
+    close_wait:
+      name: Close Duration
+      description: >-
+        How long (in seconds) to hold the TRVs at their minimum temperature
+        setpoint (fully closed position) during the exercise sequence.
+      default: 30
+      selector:
+        number:
+          min: 5
+          max: 600
+          unit_of_measurement: seconds
+          mode: slider
+    restore_wait:
+      name: Restore Wait
+      description: >-
+        How long (in seconds) to wait after restoring TRV temperatures before
+        re-enabling heating sources. This gives valve actuators time to
+        physically move back to their normal positions before the boiler or
+        heat pump is allowed to fire again.
+      default: 10
+      selector:
+        number:
+          min: 0
+          max: 120
+          unit_of_measurement: seconds
+          mode: slider
+
+# Top-level variables make blueprint inputs available inside Jinja2 templates
+variables:
+  trv_entity_list: !input trv_entities
+  heating_entity_list: !input heating_entities
+
+sequence:
+
+  # ------------------------------------------------------------------
+  # Resolve the final list of TRV entities:
+  # Use the provided list when non-empty, otherwise fall back to every
+  # climate entity registered in Home Assistant.
+  # ------------------------------------------------------------------
+  - variables:
+      target_trvs: >-
+        {%- if trv_entity_list | count > 0 -%}
+          {{ trv_entity_list | list }}
+        {%- else -%}
+          {{ states.climate | map(attribute='entity_id') | list }}
+        {%- endif -%}
+
+  # ------------------------------------------------------------------
+  # Save current TRV states (temperature setpoint + HVAC mode) so they
+  # can be restored exactly after the exercise sequence completes.
+  # ------------------------------------------------------------------
+  - alias: Save current TRV states
+    service: scene.create
+    data:
+      scene_id: trv_exercise_snapshot
+      snapshot_entities: "{{ target_trvs }}"
+
+  # ------------------------------------------------------------------
+  # Optionally save and disable heating sources.
+  # Both steps are skipped when no heating entities were configured.
+  # ------------------------------------------------------------------
+  - if:
+      - condition: template
+        value_template: "{{ heating_entity_list | count > 0 }}"
+    then:
+      - alias: Save heating source states
+        service: scene.create
+        data:
+          scene_id: trv_exercise_heating_snapshot
+          snapshot_entities: "{{ heating_entity_list }}"
+      - alias: Disable heating sources
+        service: homeassistant.turn_off
+        target:
+          entity_id: "{{ heating_entity_list }}"
+
+  # ------------------------------------------------------------------
+  # Open phase: set each TRV to its own maximum temperature limit.
+  # The limit is read dynamically from the entity's max_temp attribute
+  # (falls back to 30 °C if the attribute is unavailable).
+  # ------------------------------------------------------------------
+  - alias: Open TRVs to maximum temperature
+    repeat:
+      for_each: "{{ target_trvs }}"
+      sequence:
+        - service: climate.set_temperature
+          target:
+            entity_id: "{{ repeat.item }}"
+          data:
+            temperature: "{{ state_attr(repeat.item, 'max_temp') | float(30) }}"
+
+  - alias: Wait with TRVs fully open
+    delay:
+      seconds: !input open_wait
+
+  # ------------------------------------------------------------------
+  # Close phase: set each TRV to its own minimum temperature limit.
+  # The limit is read dynamically from the entity's min_temp attribute
+  # (falls back to 5 °C if the attribute is unavailable).
+  # ------------------------------------------------------------------
+  - alias: Close TRVs to minimum temperature
+    repeat:
+      for_each: "{{ target_trvs }}"
+      sequence:
+        - service: climate.set_temperature
+          target:
+            entity_id: "{{ repeat.item }}"
+          data:
+            temperature: "{{ state_attr(repeat.item, 'min_temp') | float(5) }}"
+
+  - alias: Wait with TRVs fully closed
+    delay:
+      seconds: !input close_wait
+
+  # ------------------------------------------------------------------
+  # Restore TRVs to their original temperature setpoints and HVAC modes
+  # by replaying the snapshot scene captured at the start.
+  # ------------------------------------------------------------------
+  - alias: Restore TRV states
+    service: scene.turn_on
+    target:
+      entity_id: scene.trv_exercise_snapshot
+    data:
+      transition: 0
+
+  # ------------------------------------------------------------------
+  # Wait for valve actuators to physically respond before re-enabling
+  # any heating sources.
+  # ------------------------------------------------------------------
+  - alias: Wait for valve response
+    delay:
+      seconds: !input restore_wait
+
+  # ------------------------------------------------------------------
+  # Restore heating sources to the states saved at the start.
+  # Skipped when no heating entities were configured.
+  # ------------------------------------------------------------------
+  - if:
+      - condition: template
+        value_template: "{{ heating_entity_list | count > 0 }}"
+    then:
+      - alias: Restore heating sources
+        service: scene.turn_on
+        target:
+          entity_id: scene.trv_exercise_heating_snapshot
+        data:
+          transition: 0
+
+# Prevent overlapping runs; a second trigger is silently discarded
+# until the current exercise sequence finishes.
+mode: single
+icon: mdi:valve
